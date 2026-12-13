@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Guardex Conveyor Intelligence System
 
 Lightweight, CPU-friendly real-time conveyor monitoring system built with Python and OpenCV for fixed CCTV/webcam monitoring.
@@ -48,3 +49,6 @@ Press `q` or `ESC` to close the preview window.
 - **Python / Packages**: Python `3.13.7`, OpenCV `4.11.0`, NumPy `2.4.2`, Streamlit `1.53.1`.
 - **Camera**: `Chicony USB2.0 Camera` accessed at index `0` via `CAP_DSHOW` at `1280x720`.
 - **CUDA / GPU**: Not currently available to Python/OpenCV (`OpenCV CUDA: 0 devices`, `PyTorch 2.10.0+cpu` with `CUDA available: False`, `nvidia-smi` missing, and `Win32_VideoController` reports `Intel(R) UHD Graphics` OK alongside `Microsoft Basic Display Adapter` in `Error` state — indicating the NVIDIA GPU driver/CUDA stack is not currently active in Windows). The lightweight CPU OpenCV pipeline runs on CPU without requiring CUDA.
+=======
+# Guardex_AI_CyberCam
+>>>>>>> 2d6de302afb02b5ef6cedc608b5c255e85e245bd
