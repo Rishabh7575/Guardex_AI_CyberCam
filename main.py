@@ -8,9 +8,11 @@ Integrates the full CPU-friendly computer vision pipeline:
 """
 
 import argparse
+from collections import deque
 import platform
+import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -595,6 +597,285 @@ def draw_pipeline_overlay(
     return annotated
 
 
+def _create_pipeline_modules(
+    cfg: SystemConfig,
+) -> Tuple[ForegroundDetector, CentroidTracker, ObjectSpeedEstimator, BeltAnalyzer]:
+    """Instantiate the four core CV pipeline stages from SystemConfig."""
+    return (
+        ForegroundDetector(cfg.detector),
+        CentroidTracker(cfg.tracker, cfg.visual_line),
+        ObjectSpeedEstimator(cfg.speed, cfg.calibration),
+        BeltAnalyzer(cfg.belt, cfg.calibration),
+    )
+
+
+class ConveyorWorker:
+    """Thread-safe background camera & CV pipeline runner for UI consumers.
+
+    Keeps OpenCV capture and all CV calculations off the UI thread, guarantees
+    single-owner webcam access, and retains only bounded telemetry history.
+    """
+
+    def __init__(self, cfg: SystemConfig, max_history: int = 120) -> None:
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._cap: Optional[cv2.VideoCapture] = None
+
+        self._status = "IDLE"
+        self._error: Optional[str] = None
+        self._source_label = "Not started"
+        self._frame_rgb: Optional[np.ndarray] = None
+        self._fps = 0.0
+        self._frame_count = 0
+        self._total_count = 0
+        self._forward_count = 0
+        self._reverse_count = 0
+        self._belt_motion: Optional[BeltMotion] = None
+        self._object_rows: List[Dict[str, Any]] = []
+        self._obj_history: Deque[Dict[str, Any]] = deque(maxlen=max_history)
+        self._belt_history: Deque[Dict[str, Any]] = deque(maxlen=max_history)
+
+        self._detector, self._tracker, self._speed_estimator, self._belt_analyzer = (
+            _create_pipeline_modules(self.cfg)
+        )
+
+    def start(self, cfg: Optional[SystemConfig] = None) -> bool:
+        """Open video source and start background processing if not already running."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            if cfg is not None:
+                self.cfg = cfg
+
+            cap, backend_name = open_video_source(self.cfg.camera)
+            if cap is None:
+                target = (
+                    self.cfg.camera.video_path
+                    or f"webcam index {self.cfg.camera.source_index}"
+                )
+                self._status = "ERROR"
+                self._error = (
+                    f"Unable to open {target}. Verify device connection and ensure "
+                    "no other process holds the camera."
+                )
+                self._frame_rgb = None
+                return False
+
+            actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self._cap = cap
+            self._source_label = (
+                f"Video ({actual_w}x{actual_h})"
+                if self.cfg.camera.video_path
+                else f"Cam {self.cfg.camera.source_index} ({backend_name}, {actual_w}x{actual_h})"
+            )
+
+            self._detector, self._tracker, self._speed_estimator, self._belt_analyzer = (
+                _create_pipeline_modules(self.cfg)
+            )
+            self._status = "RUNNING"
+            self._error = None
+            self._fps = 0.0
+            self._frame_count = 0
+            self._total_count = 0
+            self._forward_count = 0
+            self._reverse_count = 0
+            self._belt_motion = None
+            self._object_rows = []
+            self._obj_history.clear()
+            self._belt_history.clear()
+
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run_loop, daemon=True)
+            self._thread.start()
+            return True
+
+    def stop(self) -> None:
+        """Stop background processing and release the camera cleanly."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.5)
+        with self._lock:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+            if self._status == "RUNNING":
+                self._status = "IDLE"
+            self._thread = None
+
+    def update_live_settings(
+        self,
+        pixels_per_meter: Optional[float],
+        det_roi: Optional[Tuple[int, int, int, int]],
+        belt_roi: Optional[Tuple[int, int, int, int]],
+        min_contour_area: float,
+        line_orientation: str,
+        line_direction: str,
+    ) -> None:
+        """Apply calibration, ROI, and line changes safely without reopening camera."""
+        with self._lock:
+            self.cfg.calibration.pixels_per_meter = pixels_per_meter
+            self.cfg.detector.roi = det_roi
+            self.cfg.detector.min_contour_area = float(min_contour_area)
+            self.cfg.belt.roi = belt_roi
+            self.cfg.visual_line.orientation = line_orientation
+            self.cfg.visual_line.direction = line_direction
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        """Return a thread-safe copy of latest rendered frame and pipeline telemetry."""
+        with self._lock:
+            return {
+                "status": self._status,
+                "error": self._error,
+                "source_label": self._source_label,
+                "frame_rgb": None if self._frame_rgb is None else self._frame_rgb.copy(),
+                "fps": self._fps,
+                "frame_count": self._frame_count,
+                "total_count": self._total_count,
+                "forward_count": self._forward_count,
+                "reverse_count": self._reverse_count,
+                "belt_motion": self._belt_motion,
+                "object_rows": list(self._object_rows),
+                "obj_history": list(self._obj_history),
+                "belt_history": list(self._belt_history),
+                "pixels_per_meter": self.cfg.calibration.pixels_per_meter,
+            }
+
+    def _run_loop(self) -> None:
+        prev_ts = time.perf_counter()
+        smoothed_fps = 0.0
+        belt_stopped = False
+
+        try:
+            while not self._stop_event.is_set():
+                cap = self._cap
+                if cap is None:
+                    break
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    with self._lock:
+                        if self.cfg.camera.video_path:
+                            self._status = "IDLE"
+                            self._error = "Video playback reached end of file."
+                        else:
+                            self._status = "DISCONNECTED"
+                            self._error = "Camera disconnected or stopped delivering frames."
+                    break
+
+                now_ts = time.perf_counter()
+                dt = now_ts - prev_ts
+                prev_ts = now_ts
+                if dt > 0:
+                    instant_fps = 1.0 / dt
+                    smoothed_fps = (
+                        instant_fps
+                        if smoothed_fps == 0.0
+                        else (0.2 * instant_fps + 0.8 * smoothed_fps)
+                    )
+
+                with self._lock:
+                    ppm = self.cfg.calibration.pixels_per_meter
+                    detections, fg_mask = self._detector.detect(
+                        frame, belt_stopped=belt_stopped
+                    )
+                    det_roi = self._detector.resolve_roi(frame.shape)
+                    line_pts = compute_visual_line(det_roi, self.cfg.visual_line)
+
+                    belt_motion = self._belt_analyzer.update(
+                        frame,
+                        now_ts,
+                        fg_mask=fg_mask,
+                        detection_roi=det_roi,
+                    )
+                    belt_stopped = belt_motion.belt_stopped
+
+                    tracks = self._tracker.update(detections, line_pts=line_pts)
+                    speeds = self._speed_estimator.update(
+                        tracks,
+                        now_ts,
+                        belt_velocity_px_s=belt_motion.velocity_px_s,
+                        belt_confident=belt_motion.confident,
+                    )
+
+                    annotated_bgr = draw_pipeline_overlay(
+                        frame=frame,
+                        tracks=tracks,
+                        speeds=speeds,
+                        belt_motion=belt_motion,
+                        det_roi=det_roi,
+                        line_pts=line_pts,
+                        total_count=self._tracker.total_count,
+                        forward_count=self._tracker.forward_count,
+                        reverse_count=self._tracker.reverse_count,
+                        fps=smoothed_fps,
+                        source_label=self._source_label,
+                        pixels_per_meter=ppm,
+                    )
+                    frame_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+
+                    calibrated = ppm is not None and ppm > 0.0
+                    rows: List[Dict[str, Any]] = []
+                    visible_cam_speeds: List[float] = []
+                    for tr in tracks:
+                        sp = speeds.get(tr.track_id)
+                        cam_px = sp.camera_speed_px_s if sp else None
+                        cam_ms = sp.camera_speed_m_s if sp else None
+                        rel_px = sp.belt_relative_speed_px_s if sp else None
+                        rel_ms = sp.belt_relative_speed_m_s if sp else None
+                        if tr.disappeared == 0 and cam_px is not None:
+                            visible_cam_speeds.append(
+                                cam_ms if (calibrated and cam_ms is not None) else cam_px
+                            )
+                        rows.append(
+                            {
+                                "ID": tr.track_id,
+                                "State": "Visible" if tr.disappeared == 0 else "Occluded",
+                                "Camera Speed (px/s)": None if cam_px is None else round(cam_px, 1),
+                                "Camera Speed (m/s)": None if cam_ms is None else round(cam_ms, 3),
+                                "Belt-Relative (px/s)": None if rel_px is None else round(rel_px, 1),
+                                "Belt-Relative (m/s)": None if rel_ms is None else round(rel_ms, 3),
+                                "Counted": "Yes" if tr.counted else "No",
+                            }
+                        )
+
+                    self._frame_count += 1
+                    self._fps = smoothed_fps
+                    self._frame_rgb = frame_rgb
+                    self._total_count = self._tracker.total_count
+                    self._forward_count = self._tracker.forward_count
+                    self._reverse_count = self._tracker.reverse_count
+                    self._belt_motion = belt_motion
+                    self._object_rows = rows
+
+                    # Append only real observations; leave unavailable values as None.
+                    t_label = round(now_ts, 2)
+                    self._obj_history.append(
+                        {
+                            "t": t_label,
+                            "value": (
+                                round(sum(visible_cam_speeds) / len(visible_cam_speeds), 2)
+                                if visible_cam_speeds
+                                else None
+                            ),
+                        }
+                    )
+                    belt_val: Optional[float] = None
+                    if belt_motion.confident:
+                        if calibrated and belt_motion.speed_m_s is not None:
+                            belt_val = round(belt_motion.speed_m_s, 3)
+                        else:
+                            belt_val = round(belt_motion.speed_px_s, 2)
+                    self._belt_history.append({"t": t_label, "value": belt_val})
+        finally:
+            with self._lock:
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+
+
 def run_conveyor_pipeline(
     cfg: SystemConfig,
     headless: bool = False,
@@ -617,10 +898,7 @@ def run_conveyor_pipeline(
     )
     print(f"[OK] {source_label} opened ({actual_w}x{actual_h}).")
 
-    detector = ForegroundDetector(cfg.detector)
-    tracker = CentroidTracker(cfg.tracker, cfg.visual_line)
-    speed_estimator = ObjectSpeedEstimator(cfg.speed, cfg.calibration)
-    belt_analyzer = BeltAnalyzer(cfg.belt, cfg.calibration)
+    detector, tracker, speed_estimator, belt_analyzer = _create_pipeline_modules(cfg)
 
     prev_ts = time.perf_counter()
     smoothed_fps = 0.0
