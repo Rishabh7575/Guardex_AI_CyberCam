@@ -1,23 +1,34 @@
-"""Guardex Conveyor Intelligence System - Stage 1 Entry Point.
+"""Guardex Conveyor Intelligence System - Main Entry Point.
 
-Stage 1 responsibilities:
-1. Inspect Python environment, OpenCV, and CUDA availability.
-2. Verify webcam access (default index 0).
-3. Run a lightweight live webcam preview with timestamp-based FPS display.
-
-Object detection, tracking, optical flow, and dashboard integration will be
-wired in sequentially after the webcam check succeeds.
+Integrates the full CPU-friendly computer vision pipeline:
+1. Foreground detection (MOG2 + morphology + contours) in detector.py
+2. Centroid tracking + virtual line counting in tracker.py
+3. Timestamp-based individual object speed in speed_estimator.py
+4. Independent optical-flow belt analysis in belt_analyzer.py
 """
 
 import argparse
 import platform
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from config import CameraConfig, SystemConfig
+from belt_analyzer import BeltAnalyzer, BeltMotion
+from config import (
+    BeltConfig,
+    CalibrationConfig,
+    CameraConfig,
+    DetectorConfig,
+    SpeedConfig,
+    SystemConfig,
+    TrackerConfig,
+    VisualLineConfig,
+)
+from detector import Detection, ForegroundDetector
+from speed_estimator import ObjectSpeed, ObjectSpeedEstimator
+from tracker import CentroidTracker, Track
 
 
 def check_environment() -> Dict[str, object]:
@@ -129,6 +140,193 @@ def draw_preview_overlay(
     return annotated
 
 
+def compute_visual_line(
+    roi: Tuple[int, int, int, int],
+    line_cfg: VisualLineConfig,
+) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Compute endpoints for the visual-only virtual counting line inside the ROI."""
+    rx, ry, rw, rh = roi
+    ratio = max(0.05, min(0.95, float(line_cfg.position_ratio)))
+
+    if line_cfg.orientation == "horizontal":
+        y = int(round(ry + rh * ratio))
+        return (rx, y), (rx + rw, y)
+
+    # Default vertical line across the conveyor belt.
+    x = int(round(rx + rw * ratio))
+    return (x, ry), (x, ry + rh)
+
+
+def draw_detection_overlay(
+    frame: np.ndarray,
+    detections: List[Detection],
+    roi: Tuple[int, int, int, int],
+    line_pts: Tuple[Tuple[int, int], Tuple[int, int]],
+    fps: float,
+    camera_index: int,
+    backend_name: str,
+) -> np.ndarray:
+    """Render ROI, visual counting line, detections, centroids, object count, and FPS."""
+    annotated = frame.copy()
+    h, w = annotated.shape[:2]
+    rx, ry, rw, rh = roi
+
+    # Draw conveyor ROI boundary when a sub-frame ROI is active.
+    if (rx, ry, rw, rh) != (0, 0, w, h):
+        cv2.rectangle(annotated, (rx, ry), (rx + rw, ry + rh), (255, 190, 0), 2)
+        cv2.putText(
+            annotated,
+            "Conveyor ROI",
+            (rx + 6, max(20, ry - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 190, 0),
+            2,
+            cv2.LINE_AA,
+        )
+
+    # Draw clearly visible virtual counting line (visual reference only in Stage 2).
+    p1, p2 = line_pts
+    cv2.line(annotated, p1, p2, (0, 220, 255), 3, cv2.LINE_AA)
+    label_pos = (min(w - 230, p1[0] + 8), max(24, p1[1] + 24))
+    cv2.putText(
+        annotated,
+        "Counting Line (Visual)",
+        label_pos,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (0, 220, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    # Draw bounding boxes and centroid markers for each detected object.
+    for det in detections:
+        bx, by, bw, bh = det.bbox
+        cx, cy = det.centroid
+        cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (40, 220, 90), 2)
+        cv2.circle(annotated, (cx, cy), 5, (0, 60, 255), -1)
+        cv2.circle(annotated, (cx, cy), 7, (255, 255, 255), 1)
+
+    # Top-left status HUD.
+    hud_lines = [
+        f"Guardex Conveyor | Stage 2 Detection",
+        f"Cam {camera_index} ({backend_name}) | {w}x{h} | FPS: {fps:.1f}",
+        f"Detected Objects: {len(detections)} | Press 'Q' or ESC to quit",
+    ]
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (10, 10), (540, 94), (18, 18, 18), -1)
+    cv2.addWeighted(overlay, 0.65, annotated, 0.35, 0, annotated)
+
+    y = 32
+    for idx, text in enumerate(hud_lines):
+        if idx == 1:
+            color = (0, 230, 140)
+        elif idx == 2:
+            color = (0, 220, 255)
+        else:
+            color = (235, 235, 235)
+        cv2.putText(
+            annotated,
+            text,
+            (20, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.56,
+            color,
+            2 if idx < 2 else 1,
+            cv2.LINE_AA,
+        )
+        y += 24
+
+    return annotated
+
+
+def run_detection_loop(
+    cfg: SystemConfig,
+    headless: bool = False,
+    max_frames: Optional[int] = None,
+    show_mask: bool = False,
+) -> bool:
+    """Run live webcam capture with Stage 2 background subtraction & contour detection."""
+    cap, backend_name = open_webcam(cfg.camera)
+    if cap is None:
+        print(
+            f"[ERROR] Could not open or read from webcam index {cfg.camera.source_index}."
+        )
+        return False
+
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(
+        f"[OK] Webcam index {cfg.camera.source_index} opened via {backend_name} "
+        f"({actual_w}x{actual_h})."
+    )
+
+    detector = ForegroundDetector(cfg.detector)
+    prev_ts = time.perf_counter()
+    smoothed_fps = 0.0
+    frame_count = 0
+    max_objects_seen = 0
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                print("[WARN] Failed to read frame from webcam; stopping loop.")
+                break
+
+            now_ts = time.perf_counter()
+            dt = now_ts - prev_ts
+            prev_ts = now_ts
+            if dt > 0:
+                instant_fps = 1.0 / dt
+                smoothed_fps = (
+                    instant_fps
+                    if smoothed_fps == 0.0
+                    else (0.2 * instant_fps + 0.8 * smoothed_fps)
+                )
+
+            detections, fg_mask = detector.detect(frame)
+            roi = detector.resolve_roi(frame.shape)
+            line_pts = compute_visual_line(roi, cfg.visual_line)
+
+            frame_count += 1
+            max_objects_seen = max(max_objects_seen, len(detections))
+
+            if not headless:
+                annotated = draw_detection_overlay(
+                    frame,
+                    detections,
+                    roi,
+                    line_pts,
+                    smoothed_fps,
+                    cfg.camera.source_index,
+                    backend_name,
+                )
+                cv2.imshow(cfg.camera.window_title, annotated)
+                if show_mask:
+                    cv2.imshow("Foreground Mask (MOG2)", fg_mask)
+
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):  # 'q', 'Q', or ESC
+                    break
+                if cv2.getWindowProperty(cfg.camera.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+
+            if max_frames is not None and frame_count >= max_frames:
+                break
+    finally:
+        cap.release()
+        if not headless:
+            cv2.destroyAllWindows()
+
+    print(
+        f"[INFO] Processed {frame_count} frame(s). "
+        f"Last FPS: {smoothed_fps:.1f} | Peak detections in a frame: {max_objects_seen}"
+    )
+    return frame_count > 0
+
+
 def run_webcam_preview(
     camera_cfg: CameraConfig,
     headless: bool = False,
@@ -183,7 +381,9 @@ def run_webcam_preview(
                 )
                 cv2.imshow(camera_cfg.window_title, annotated)
                 key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):  # 'q' or ESC
+                if key in (ord("q"), ord("Q"), 27):  # 'q', 'Q', or ESC
+                    break
+                if cv2.getWindowProperty(camera_cfg.window_title, cv2.WND_PROP_VISIBLE) < 1:
                     break
 
             if max_frames is not None and frame_count >= max_frames:
@@ -219,12 +419,303 @@ def print_environment_report(info: Dict[str, object]) -> None:
     print("=======================================")
 
 
+def open_video_source(
+    camera_cfg: CameraConfig,
+) -> Tuple[Optional[cv2.VideoCapture], str]:
+    """Open either a configured video file or the webcam device."""
+    if camera_cfg.video_path:
+        cap = cv2.VideoCapture(camera_cfg.video_path)
+        if cap.isOpened():
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                return cap, "VIDEO_FILE"
+        cap.release()
+        return None, "NONE"
+    return open_webcam(camera_cfg)
+
+
+def draw_pipeline_overlay(
+    frame: np.ndarray,
+    tracks: List[Track],
+    speeds: Dict[int, ObjectSpeed],
+    belt_motion: BeltMotion,
+    det_roi: Tuple[int, int, int, int],
+    line_pts: Tuple[Tuple[int, int], Tuple[int, int]],
+    total_count: int,
+    forward_count: int,
+    reverse_count: int,
+    fps: float,
+    source_label: str,
+    pixels_per_meter: Optional[float],
+) -> np.ndarray:
+    """Render ROIs, optical flow points, counting line, tracks, speeds, and HUD."""
+    annotated = frame.copy()
+    h, w = annotated.shape[:2]
+    calibrated = pixels_per_meter is not None and pixels_per_meter > 0.0
+
+    # Draw detection ROI when smaller than the full frame.
+    rx, ry, rw, rh = det_roi
+    if (rx, ry, rw, rh) != (0, 0, w, h):
+        cv2.rectangle(annotated, (rx, ry), (rx + rw, ry + rh), (255, 190, 0), 2)
+        cv2.putText(
+            annotated,
+            "Detection ROI",
+            (rx + 6, max(20, ry - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (255, 190, 0),
+            2,
+            cv2.LINE_AA,
+        )
+
+    # Draw separate belt-only ROI and tracked Lucas-Kanade points.
+    bx, by, bw, bh = belt_motion.roi
+    cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (210, 90, 230), 2)
+    cv2.putText(
+        annotated,
+        "Belt ROI (Optical Flow)",
+        (bx + 6, max(20, by - 6)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (210, 90, 230),
+        1,
+        cv2.LINE_AA,
+    )
+    if belt_motion.points_curr is not None:
+        for pt in belt_motion.points_curr:
+            px, py = int(round(pt[0])), int(round(pt[1]))
+            cv2.circle(annotated, (px, py), 2, (0, 255, 180), -1)
+
+    # Draw virtual counting line.
+    p1, p2 = line_pts
+    cv2.line(annotated, p1, p2, (0, 220, 255), 3, cv2.LINE_AA)
+    cv2.putText(
+        annotated,
+        f"Counting Line | Passed: {total_count}",
+        (min(w - 260, p1[0] + 8), max(24, p1[1] + 24)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (0, 220, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    # Draw confirmed tracks, persistent IDs, centroids, and individual speeds.
+    for track in tracks:
+        tx, ty, tw, th = track.bbox
+        cx, cy = int(round(track.centroid[0])), int(round(track.centroid[1]))
+        box_color = (40, 220, 90) if track.disappeared == 0 else (0, 165, 255)
+        cv2.rectangle(annotated, (tx, ty), (tx + tw, ty + th), box_color, 2)
+        cv2.circle(annotated, (cx, cy), 4, (0, 60, 255), -1)
+
+        sp = speeds.get(track.track_id)
+        if sp is None:
+            speed_txt = "..."
+        elif calibrated and sp.camera_speed_m_s is not None:
+            if sp.belt_relative_speed_m_s is not None:
+                speed_txt = (
+                    f"cam {sp.camera_speed_m_s:.2f}m/s | rel {sp.belt_relative_speed_m_s:.2f}m/s"
+                )
+            else:
+                speed_txt = f"cam {sp.camera_speed_m_s:.2f}m/s | rel n/a"
+        else:
+            if sp.belt_relative_speed_px_s is not None:
+                speed_txt = (
+                    f"cam {sp.camera_speed_px_s:.0f}px/s | rel {sp.belt_relative_speed_px_s:.0f}px/s"
+                )
+            else:
+                speed_txt = f"cam {sp.camera_speed_px_s:.0f}px/s | rel n/a"
+
+        label = f"ID {track.track_id} | {speed_txt}"
+        cv2.putText(
+            annotated,
+            label,
+            (tx, max(18, ty - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            box_color,
+            2,
+            cv2.LINE_AA,
+        )
+
+    # Format belt status banner cleanly without inventing numbers when unconfident.
+    if not belt_motion.confident:
+        belt_line = f"Belt: N/A ({belt_motion.status_text}, pts={belt_motion.tracked_points})"
+        belt_color = (0, 165, 255)
+    elif calibrated and belt_motion.speed_m_s is not None:
+        belt_line = (
+            f"Belt: {belt_motion.speed_m_s:.2f} m/s ({belt_motion.status_text}, "
+            f"pts={belt_motion.tracked_points})"
+        )
+        belt_color = (0, 230, 140) if not belt_motion.belt_stopped else (0, 200, 255)
+    else:
+        belt_line = (
+            f"Belt: {belt_motion.speed_px_s:.1f} px/s ({belt_motion.status_text}, "
+            f"pts={belt_motion.tracked_points})"
+        )
+        belt_color = (0, 230, 140) if not belt_motion.belt_stopped else (0, 200, 255)
+
+    cal_line = (
+        f"Calibration: {pixels_per_meter:.1f} px/m"
+        if calibrated
+        else "Calibration: UNCALIBRATED (px/s only)"
+    )
+
+    visible_count = sum(1 for t in tracks if t.disappeared == 0)
+    hud_lines = [
+        (f"Guardex Conveyor | {source_label} | {w}x{h} | FPS: {fps:.1f}", (235, 235, 235)),
+        (
+            f"Active: {visible_count} | Passed: {total_count} "
+            f"(Fwd: {forward_count}, Rev: {reverse_count})",
+            (0, 220, 255),
+        ),
+        (belt_line, belt_color),
+        (f"{cal_line} | Q/ESC to quit", (200, 200, 200)),
+    ]
+
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (10, 10), (650, 118), (18, 18, 18), -1)
+    cv2.addWeighted(overlay, 0.68, annotated, 0.32, 0, annotated)
+
+    y = 32
+    for text, color in hud_lines:
+        cv2.putText(
+            annotated,
+            text,
+            (20, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.54,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+        y += 24
+
+    return annotated
+
+
+def run_conveyor_pipeline(
+    cfg: SystemConfig,
+    headless: bool = False,
+    max_frames: Optional[int] = None,
+    show_mask: bool = False,
+) -> bool:
+    """Run the full detection, tracking, counting, speed, and belt-flow pipeline."""
+    cap, backend_name = open_video_source(cfg.camera)
+    if cap is None:
+        target = cfg.camera.video_path or f"webcam index {cfg.camera.source_index}"
+        print(f"[ERROR] Could not open or read from {target}.")
+        return False
+
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    source_label = (
+        "Video"
+        if cfg.camera.video_path
+        else f"Cam {cfg.camera.source_index} ({backend_name})"
+    )
+    print(f"[OK] {source_label} opened ({actual_w}x{actual_h}).")
+
+    detector = ForegroundDetector(cfg.detector)
+    tracker = CentroidTracker(cfg.tracker, cfg.visual_line)
+    speed_estimator = ObjectSpeedEstimator(cfg.speed, cfg.calibration)
+    belt_analyzer = BeltAnalyzer(cfg.belt, cfg.calibration)
+
+    prev_ts = time.perf_counter()
+    smoothed_fps = 0.0
+    frame_count = 0
+    belt_stopped = False
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            now_ts = time.perf_counter()
+            dt = now_ts - prev_ts
+            prev_ts = now_ts
+            if dt > 0:
+                instant_fps = 1.0 / dt
+                smoothed_fps = (
+                    instant_fps
+                    if smoothed_fps == 0.0
+                    else (0.2 * instant_fps + 0.8 * smoothed_fps)
+                )
+
+            detections, fg_mask = detector.detect(frame, belt_stopped=belt_stopped)
+            det_roi = detector.resolve_roi(frame.shape)
+            line_pts = compute_visual_line(det_roi, cfg.visual_line)
+
+            # Belt optical flow runs independently of object tracking.
+            belt_motion = belt_analyzer.update(
+                frame,
+                now_ts,
+                fg_mask=fg_mask,
+                detection_roi=det_roi,
+            )
+            belt_stopped = belt_motion.belt_stopped
+
+            tracks = tracker.update(detections, line_pts=line_pts)
+            speeds = speed_estimator.update(
+                tracks,
+                now_ts,
+                belt_velocity_px_s=belt_motion.velocity_px_s,
+                belt_confident=belt_motion.confident,
+            )
+
+            frame_count += 1
+
+            if not headless:
+                annotated = draw_pipeline_overlay(
+                    frame=frame,
+                    tracks=tracks,
+                    speeds=speeds,
+                    belt_motion=belt_motion,
+                    det_roi=det_roi,
+                    line_pts=line_pts,
+                    total_count=tracker.total_count,
+                    forward_count=tracker.forward_count,
+                    reverse_count=tracker.reverse_count,
+                    fps=smoothed_fps,
+                    source_label=source_label,
+                    pixels_per_meter=cfg.calibration.pixels_per_meter,
+                )
+                cv2.imshow(cfg.camera.window_title, annotated)
+                if show_mask:
+                    cv2.imshow("Foreground Mask (MOG2)", fg_mask)
+
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+                if cv2.getWindowProperty(cfg.camera.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+
+            if max_frames is not None and frame_count >= max_frames:
+                break
+    finally:
+        cap.release()
+        if not headless:
+            cv2.destroyAllWindows()
+
+    print(
+        f"[INFO] Processed {frame_count} frame(s) | Last FPS: {smoothed_fps:.1f} | "
+        f"Total Passed: {tracker.total_count} "
+        f"(Fwd: {tracker.forward_count}, Rev: {tracker.reverse_count})"
+    )
+    return frame_count > 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Guardex Conveyor Intelligence System - Stage 1 Webcam Test"
+        description="Guardex Conveyor Intelligence System"
     )
     parser.add_argument(
         "--camera", type=int, default=0, help="Webcam device index (default: 0)"
+    )
+    parser.add_argument(
+        "--video", type=str, default=None, help="Optional path to a video file"
     )
     parser.add_argument(
         "--width", type=int, default=1280, help="Requested frame width (default: 1280)"
@@ -233,15 +724,70 @@ def parse_args() -> argparse.Namespace:
         "--height", type=int, default=720, help="Requested frame height (default: 720)"
     )
     parser.add_argument(
+        "--roi",
+        type=int,
+        nargs=4,
+        metavar=("X", "Y", "W", "H"),
+        default=None,
+        help="Optional detection ROI rectangle in pixels: X Y W H",
+    )
+    parser.add_argument(
+        "--belt-roi",
+        type=int,
+        nargs=4,
+        metavar=("X", "Y", "W", "H"),
+        default=None,
+        help="Optional belt-only optical flow ROI in pixels: X Y W H",
+    )
+    parser.add_argument(
+        "--min-area",
+        type=float,
+        default=800.0,
+        help="Minimum contour area in px^2 (default: 800)",
+    )
+    parser.add_argument(
+        "--line-orientation",
+        choices=("vertical", "horizontal"),
+        default="vertical",
+        help="Counting line orientation (default: vertical)",
+    )
+    parser.add_argument(
+        "--direction",
+        choices=("any", "neg_to_pos", "pos_to_neg"),
+        default="any",
+        help="Allowed crossing direction for total count (default: any)",
+    )
+    parser.add_argument(
+        "--px-per-meter",
+        type=float,
+        default=None,
+        help="Physical scale calibration in pixels per meter (optional)",
+    )
+    parser.add_argument(
+        "--show-mask",
+        action="store_true",
+        help="Also show the MOG2 binary foreground mask window",
+    )
+    parser.add_argument(
+        "--preview-only",
+        action="store_true",
+        help="Run Stage 1 raw webcam preview only",
+    )
+    parser.add_argument(
+        "--detect-only",
+        action="store_true",
+        help="Run Stage 2 detection-only overlay without tracking/counting/speed",
+    )
+    parser.add_argument(
         "--headless",
         action="store_true",
-        help="Capture frames without opening a GUI window (for smoke testing)",
+        help="Process frames without opening a GUI window (for smoke testing)",
     )
     parser.add_argument(
         "--frames",
         type=int,
         default=None,
-        help="Optional maximum number of frames to capture before exiting",
+        help="Optional maximum number of frames to process before exiting",
     )
     return parser.parse_args()
 
@@ -251,17 +797,47 @@ def main() -> int:
     cfg = SystemConfig(
         camera=CameraConfig(
             source_index=args.camera,
+            video_path=args.video,
             frame_width=args.width,
             frame_height=args.height,
-        )
+        ),
+        detector=DetectorConfig(
+            roi=tuple(args.roi) if args.roi is not None else None,
+            min_contour_area=args.min_area,
+        ),
+        tracker=TrackerConfig(),
+        visual_line=VisualLineConfig(
+            orientation=args.line_orientation,
+            direction=args.direction,
+        ),
+        speed=SpeedConfig(),
+        belt=BeltConfig(
+            roi=tuple(args.belt_roi) if args.belt_roi is not None else None,
+        ),
+        calibration=CalibrationConfig(pixels_per_meter=args.px_per_meter),
     )
 
     env_info = check_environment()
     print_environment_report(env_info)
 
-    success = run_webcam_preview(
-        cfg.camera, headless=args.headless, max_frames=args.frames
-    )
+    if args.preview_only:
+        success = run_webcam_preview(
+            cfg.camera, headless=args.headless, max_frames=args.frames
+        )
+    elif args.detect_only:
+        success = run_detection_loop(
+            cfg,
+            headless=args.headless,
+            max_frames=args.frames,
+            show_mask=args.show_mask,
+        )
+    else:
+        success = run_conveyor_pipeline(
+            cfg,
+            headless=args.headless,
+            max_frames=args.frames,
+            show_mask=args.show_mask,
+        )
     return 0 if success else 1
 
 
