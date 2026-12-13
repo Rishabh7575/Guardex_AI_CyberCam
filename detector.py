@@ -52,6 +52,7 @@ class ForegroundDetector:
         )
 
         self._frame_count = 0
+        self._recovery_remaining = 0
 
     def resolve_roi(self, frame_shape: Tuple[int, ...]) -> Tuple[int, int, int, int]:
         """Return a valid (x, y, w, h) ROI clamped inside the given frame shape."""
@@ -101,8 +102,11 @@ class ForegroundDetector:
                 k += 1  # GaussianBlur requires an odd kernel size.
             gray = cv2.GaussianBlur(gray, (k, k), 0)
 
-        # Adapt quickly during initial warmup frames, freeze on confirmed stops.
-        if self._frame_count <= self.config.warmup_frames:
+        # Adapt quickly during initial warmup or lighting recovery; freeze on belt stops.
+        if self._recovery_remaining > 0:
+            lr = self.config.lighting_recovery_lr
+            self._recovery_remaining -= 1
+        elif self._frame_count <= self.config.warmup_frames:
             lr = self.config.warmup_learning_rate
         elif belt_stopped:
             lr = self.config.learning_rate_stopped
@@ -113,6 +117,16 @@ class ForegroundDetector:
 
         # Keep only strong foreground (255), dropping MOG2 shadow pixels (127).
         _, fg_mask = cv2.threshold(raw_mask, 200, 255, cv2.THRESH_BINARY)
+
+        # Guard against sudden global lighting jumps (e.g., room lights switched on/off).
+        fg_ratio = float(np.count_nonzero(fg_mask)) / float(fg_mask.size)
+        if (
+            self._frame_count > self.config.warmup_frames
+            and fg_ratio >= self.config.lighting_jump_ratio
+        ):
+            self._recovery_remaining = self.config.lighting_recovery_frames
+            self._bg_subtractor.apply(gray, learningRate=self.config.lighting_recovery_lr)
+            return [], np.zeros((frame_h, frame_w), dtype=np.uint8)
 
         # Opening removes isolated noise specks; closing bridges small internal gaps.
         cleaned = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, self._open_kernel)

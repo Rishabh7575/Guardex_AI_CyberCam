@@ -22,6 +22,7 @@ class Track:
     track_id: int
     bbox: Tuple[int, int, int, int]
     centroid: Tuple[float, float]
+    area: float = 0.0
     hits: int = 1
     disappeared: int = 0
     confirmed: bool = False
@@ -83,33 +84,43 @@ class CentroidTracker:
         self,
         detections: List[Detection],
         line_pts: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+        belt_stopped: bool = False,
     ) -> List[Track]:
         """Match incoming detections to existing tracks and update line counts.
 
         Returns the list of confirmed tracks (sorted by track_id).
         """
+        max_miss = (
+            self.tracker_config.max_disappeared * 2
+            if belt_stopped
+            else self.tracker_config.max_disappeared
+        )
+
         if not self._tracks:
             for det in detections:
                 self._register(det, line_pts)
             return self._sorted_confirmed()
 
         if not detections:
-            self._mark_all_unmatched()
+            self._mark_all_unmatched(max_miss)
             return self._sorted_confirmed()
 
         track_ids = list(self._tracks.keys())
         candidate_pairs: List[Tuple[float, int, int]] = []
 
-        # Build pairwise Euclidean distances between tracks and new detections.
+        # Build pairwise matching costs (centroid distance + light area tie-breaker).
         for t_idx, tid in enumerate(track_ids):
-            tx, ty = self._tracks[tid].centroid
+            track = self._tracks[tid]
+            tx, ty = track.centroid
             for d_idx, det in enumerate(detections):
                 dx, dy = det.centroid
                 dist = math.hypot(dx - tx, dy - ty)
                 if dist <= self.tracker_config.max_match_distance:
-                    candidate_pairs.append((dist, t_idx, d_idx))
+                    max_area = max(track.area, det.area, 1.0)
+                    area_penalty = 20.0 * abs(det.area - track.area) / max_area
+                    candidate_pairs.append((dist + area_penalty, t_idx, d_idx))
 
-        # Sort closest pairs first so each track and detection matches at most once.
+        # Sort lowest-cost pairs first so each track and detection matches at most once.
         candidate_pairs.sort(key=lambda item: item[0])
 
         matched_tracks = set()
@@ -125,6 +136,7 @@ class CentroidTracker:
             track = self._tracks[tid]
             track.bbox = det.bbox
             track.centroid = (float(det.centroid[0]), float(det.centroid[1]))
+            track.area = det.area
             track.hits += 1
             track.disappeared = 0
             if track.hits >= self.tracker_config.min_hits:
@@ -137,7 +149,7 @@ class CentroidTracker:
         for t_idx, tid in enumerate(track_ids):
             if t_idx not in matched_tracks:
                 self._tracks[tid].disappeared += 1
-                if self._tracks[tid].disappeared > self.tracker_config.max_disappeared:
+                if self._tracks[tid].disappeared > max_miss:
                     del self._tracks[tid]
 
         # Register remaining unmatched detections as new tentative tracks.
@@ -157,6 +169,7 @@ class CentroidTracker:
             track_id=self._next_id,
             bbox=det.bbox,
             centroid=(float(det.centroid[0]), float(det.centroid[1])),
+            area=det.area,
             hits=1,
             disappeared=0,
             confirmed=confirmed,
@@ -168,11 +181,11 @@ class CentroidTracker:
 
         self._tracks[track.track_id] = track
 
-    def _mark_all_unmatched(self) -> None:
+    def _mark_all_unmatched(self, max_miss: int) -> None:
         stale_ids = []
         for tid, track in self._tracks.items():
             track.disappeared += 1
-            if track.disappeared > self.tracker_config.max_disappeared:
+            if track.disappeared > max_miss:
                 stale_ids.append(tid)
         for tid in stale_ids:
             del self._tracks[tid]

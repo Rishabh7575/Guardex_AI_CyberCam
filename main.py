@@ -597,6 +597,47 @@ def draw_pipeline_overlay(
     return annotated
 
 
+def _step_pipeline(
+    frame: np.ndarray,
+    now_ts: float,
+    belt_stopped: bool,
+    cfg: SystemConfig,
+    detector: ForegroundDetector,
+    tracker: CentroidTracker,
+    speed_estimator: ObjectSpeedEstimator,
+    belt_analyzer: BeltAnalyzer,
+) -> Tuple[
+    List[Track],
+    Dict[int, ObjectSpeed],
+    BeltMotion,
+    Tuple[int, int, int, int],
+    Tuple[Tuple[int, int], Tuple[int, int]],
+    np.ndarray,
+]:
+    """Run one frame through detection, belt optical flow, tracking, and speed."""
+    detections, fg_mask = detector.detect(frame, belt_stopped=belt_stopped)
+    det_roi = detector.resolve_roi(frame.shape)
+    line_pts = compute_visual_line(det_roi, cfg.visual_line)
+
+    # Belt optical flow runs independently of object tracking.
+    belt_motion = belt_analyzer.update(
+        frame,
+        now_ts,
+        fg_mask=fg_mask,
+        detection_roi=det_roi,
+    )
+    tracks = tracker.update(
+        detections, line_pts=line_pts, belt_stopped=belt_motion.belt_stopped
+    )
+    speeds = speed_estimator.update(
+        tracks,
+        now_ts,
+        belt_velocity_px_s=belt_motion.velocity_px_s,
+        belt_confident=belt_motion.confident,
+    )
+    return tracks, speeds, belt_motion, det_roi, line_pts, fg_mask
+
+
 def _create_pipeline_modules(
     cfg: SystemConfig,
 ) -> Tuple[ForegroundDetector, CentroidTracker, ObjectSpeedEstimator, BeltAnalyzer]:
@@ -731,7 +772,7 @@ class ConveyorWorker:
                 "status": self._status,
                 "error": self._error,
                 "source_label": self._source_label,
-                "frame_rgb": None if self._frame_rgb is None else self._frame_rgb.copy(),
+                "frame_rgb": self._frame_rgb,
                 "fps": self._fps,
                 "frame_count": self._frame_count,
                 "total_count": self._total_count,
@@ -754,7 +795,11 @@ class ConveyorWorker:
                 cap = self._cap
                 if cap is None:
                     break
-                ok, frame = cap.read()
+                try:
+                    ok, frame = cap.read()
+                except cv2.error:
+                    ok, frame = False, None
+
                 if not ok or frame is None:
                     with self._lock:
                         if self.cfg.camera.video_path:
@@ -778,27 +823,17 @@ class ConveyorWorker:
 
                 with self._lock:
                     ppm = self.cfg.calibration.pixels_per_meter
-                    detections, fg_mask = self._detector.detect(
-                        frame, belt_stopped=belt_stopped
-                    )
-                    det_roi = self._detector.resolve_roi(frame.shape)
-                    line_pts = compute_visual_line(det_roi, self.cfg.visual_line)
-
-                    belt_motion = self._belt_analyzer.update(
-                        frame,
-                        now_ts,
-                        fg_mask=fg_mask,
-                        detection_roi=det_roi,
+                    tracks, speeds, belt_motion, det_roi, line_pts, _ = _step_pipeline(
+                        frame=frame,
+                        now_ts=now_ts,
+                        belt_stopped=belt_stopped,
+                        cfg=self.cfg,
+                        detector=self._detector,
+                        tracker=self._tracker,
+                        speed_estimator=self._speed_estimator,
+                        belt_analyzer=self._belt_analyzer,
                     )
                     belt_stopped = belt_motion.belt_stopped
-
-                    tracks = self._tracker.update(detections, line_pts=line_pts)
-                    speeds = self._speed_estimator.update(
-                        tracks,
-                        now_ts,
-                        belt_velocity_px_s=belt_motion.velocity_px_s,
-                        belt_confident=belt_motion.confident,
-                    )
 
                     annotated_bgr = draw_pipeline_overlay(
                         frame=frame,
@@ -907,7 +942,10 @@ def run_conveyor_pipeline(
 
     try:
         while True:
-            ok, frame = cap.read()
+            try:
+                ok, frame = cap.read()
+            except cv2.error:
+                ok, frame = False, None
             if not ok or frame is None:
                 break
 
@@ -922,26 +960,17 @@ def run_conveyor_pipeline(
                     else (0.2 * instant_fps + 0.8 * smoothed_fps)
                 )
 
-            detections, fg_mask = detector.detect(frame, belt_stopped=belt_stopped)
-            det_roi = detector.resolve_roi(frame.shape)
-            line_pts = compute_visual_line(det_roi, cfg.visual_line)
-
-            # Belt optical flow runs independently of object tracking.
-            belt_motion = belt_analyzer.update(
-                frame,
-                now_ts,
-                fg_mask=fg_mask,
-                detection_roi=det_roi,
+            tracks, speeds, belt_motion, det_roi, line_pts, fg_mask = _step_pipeline(
+                frame=frame,
+                now_ts=now_ts,
+                belt_stopped=belt_stopped,
+                cfg=cfg,
+                detector=detector,
+                tracker=tracker,
+                speed_estimator=speed_estimator,
+                belt_analyzer=belt_analyzer,
             )
             belt_stopped = belt_motion.belt_stopped
-
-            tracks = tracker.update(detections, line_pts=line_pts)
-            speeds = speed_estimator.update(
-                tracks,
-                now_ts,
-                belt_velocity_px_s=belt_motion.velocity_px_s,
-                belt_confident=belt_motion.confident,
-            )
 
             frame_count += 1
 

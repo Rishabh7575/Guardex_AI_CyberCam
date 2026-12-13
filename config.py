@@ -38,6 +38,11 @@ class DetectorConfig:
     learning_rate: float = 0.002
     learning_rate_stopped: float = 0.0
 
+    # Sudden global lighting-shift recovery guard.
+    lighting_jump_ratio: float = 0.55
+    lighting_recovery_frames: int = 10
+    lighting_recovery_lr: float = 0.30
+
     # Noise reduction and morphological kernel sizes (pixels).
     blur_kernel_size: int = 5
     morph_open_size: int = 5

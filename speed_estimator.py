@@ -70,7 +70,7 @@ class ObjectSpeedEstimator:
             while len(hist) > 2 and hist[0][0] < cutoff:
                 hist.popleft()
 
-            vel = self._estimate_velocity(tid, hist, timestamp_s)
+            vel = self._estimate_velocity(tid, hist)
             cam_speed_px = math.hypot(vel[0], vel[1])
             cam_speed_m = (cam_speed_px / ppm) if calibrated else None
 
@@ -98,7 +98,6 @@ class ObjectSpeedEstimator:
         self,
         track_id: int,
         hist: Deque[Tuple[float, float, float]],
-        now_s: float,
     ) -> Tuple[float, float]:
         if len(hist) < 2:
             return self._smoothed_vel.get(track_id, (0.0, 0.0))
@@ -133,6 +132,8 @@ class ObjectSpeedEstimator:
             prev_vx, prev_vy = self._smoothed_vel[track_id]
             a = self.speed_config.ema_alpha
             smoothed = (a * inst_vx + (1.0 - a) * prev_vx, a * inst_vy + (1.0 - a) * prev_vy)
+            if inst_vx == 0.0 and inst_vy == 0.0 and math.hypot(*smoothed) < 0.25:
+                smoothed = (0.0, 0.0)
 
         self._smoothed_vel[track_id] = smoothed
         return smoothed
